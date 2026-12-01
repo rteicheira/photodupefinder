@@ -1,7 +1,5 @@
 # Photo Dupe Finder
 
-Finds duplicate and similar images.
-
 Finds duplicate photos and lets you pick which copies to send to the Recycle Bin.
 
 Reads: JPEG, PNG, GIF, BMP, TIFF, WEBP, AVIF, HEIC/HEIF, and camera RAW (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, PEF, SRW).

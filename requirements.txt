@@ -1,0 +1,5 @@
+Pillow>=11.3        # JPEG PNG GIF BMP TIFF WEBP AVIF
+pillow-heif>=0.18   # HEIC / HEIF
+rawpy>=0.21         # camera RAW (CR2, NEF, ARW, DNG ...)
+numpy>=1.26
+Send2Trash>=1.8     # delete to Recycle Bin, not permanently

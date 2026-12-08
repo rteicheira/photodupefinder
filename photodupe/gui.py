@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from collections import OrderedDict
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
@@ -21,6 +22,8 @@ except Exception:  # pragma: no cover
 
 APP_NAME = "Photo Dupe Finder"
 THUMB = 340
+THUMB_CACHE = 150  # thumbnails kept in memory (up to ~460 KB each at full size)
+SKIPPED = "skipped"  # the loader dropped a thumbnail nobody needs any more
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 ICON_ICO = os.path.join(ASSETS, "icon.ico")
 ICON_PNG = os.path.join(ASSETS, "icon.png")
@@ -43,6 +46,27 @@ def open_with_default_app(path: str):
         subprocess.Popen(["xdg-open", path])
 
 
+def picture_label(n: int) -> str:
+    """1 -> A, 26 -> Z, 27 -> AA, 28 -> AB, ... (like spreadsheet columns)."""
+    s = ""
+    while n > 0:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def load_thumbnail(path: str, size: int) -> Image.Image | None:
+    """Small upright copy of the picture, or None if it can't be read. Safe off the UI thread."""
+    try:
+        img = imaging.open_image(path, draft_size=(size * 2, size * 2))
+        img.thumbnail((size, size))
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGBA")
+        return img
+    except Exception:
+        return None
+
+
 def show_in_folder(path: str):
     if sys.platform == "win32":
         subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
@@ -59,11 +83,19 @@ class App(tk.Tk):
         self.minsize(900, 600)
         self.groups: list[scanner.Group] = []
         self.current: int | None = None
-        self.thumbs: dict[str, ImageTk.PhotoImage] = {}
+        # Thumbnails: made on a background thread, kept in a small most-recently-used cache.
+        self.thumbs: OrderedDict[str, ImageTk.PhotoImage] = OrderedDict()
+        self.thumb_jobs: queue.Queue = queue.Queue()
+        self.wanted: set[str] = set()    # thumbnail keys the shown group is still waiting for
+        self.pending: set[str] = set()   # keys queued for the loader thread
+        self.card_images: dict[str, tk.Label] = {}  # key -> picture label in the shown group
+        self.shown_images: list = []     # keeps the shown group's images alive in Tk
+        self._placeholders: dict[int, ImageTk.PhotoImage] = {}
         self.msgs: queue.Queue = queue.Queue()
         self.cancel = threading.Event()
         self.scanning = False
         self._build()
+        threading.Thread(target=self._thumb_worker, daemon=True).start()
         for f in folders or []:
             self.folder_list.insert("end", f)
         self.after(100, self._poll)
@@ -227,15 +259,20 @@ class App(tk.Tk):
         try:
             t0 = time.time()
             self.msgs.put(("status", "Looking for image files…"))
-            paths = scanner.find_files(folders, recursive)
+            folder_errors: list[str] = []
+            paths = scanner.find_files(folders, recursive, folder_errors, self.cancel)
+            if self.cancel.is_set():
+                self.msgs.put(("done", None, [], "Scan cancelled."))
+                return
             self.msgs.put(("status", f"Found {len(paths):,} images. Reading them…"))
 
             def prog(done, total):
                 self.msgs.put(("progress", done, total))
 
             fps, errors = scanner.fingerprint_all(paths, prog, self.cancel)
+            errors = [f"Folder skipped: {e}" for e in folder_errors] + errors
             if self.cancel.is_set():
-                self.msgs.put(("done", [], errors, "Scan cancelled."))
+                self.msgs.put(("done", None, errors, "Scan cancelled."))
                 return
             groups = scanner.group_duplicates(fps, threshold, review)
             secs = time.time() - t0
@@ -243,10 +280,10 @@ class App(tk.Tk):
                     f"Found {sum(not g.review for g in groups):,} groups of duplicates"
                     f" and {sum(g.review for g in groups):,} to review.")
             if errors:
-                note += f" {len(errors)} files could not be read (see Errors window)."
+                note += f" {len(errors)} files or folders could not be read (see Errors window)."
             self.msgs.put(("done", groups, errors, note))
         except Exception as e:  # show, don't crash
-            self.msgs.put(("done", [], [str(e)], f"Scan failed: {e}"))
+            self.msgs.put(("done", None, [str(e)], f"Scan failed: {e}"))
 
     def _poll(self):
         try:
@@ -258,14 +295,21 @@ class App(tk.Tk):
                     _, done, total = m
                     self.progress.configure(maximum=max(total, 1), value=done)
                     self.status.set(f"Reading images: {done:,} of {total:,}")
+                elif m[0] == "thumb":
+                    self._thumb_ready(*m[1:])
                 elif m[0] == "done":
-                    _, groups, errors, note = m
+                    _, groups, errors, note = m  # groups is None when cancelled or failed
                     self.scanning = False
                     self.scan_btn.configure(state="normal")
                     self.cancel_btn.configure(state="disabled")
+                    if groups is None:  # keep the previous results
+                        if self.groups:
+                            note += " The previous results are still shown."
+                        self._update_summary()
+                    else:
+                        self.groups = groups
+                        self._fill_tree()
                     self.status.set(note)
-                    self.groups = groups
-                    self._fill_tree()
                     if errors:
                         self._show_errors(errors)
         except queue.Empty:
@@ -274,7 +318,7 @@ class App(tk.Tk):
 
     def _show_errors(self, errors):
         w = tk.Toplevel(self)
-        w.title("Files that could not be read")
+        w.title("Files and folders that could not be read")
         t = tk.Text(w, width=110, height=20, wrap="none")
         t.insert("1.0", "\n".join(errors))
         t.pack(fill="both", expand=True)
@@ -307,35 +351,72 @@ class App(tk.Tk):
         self._show_group(int(sel[0]) if sel else None)
 
     def _step(self, d):
-        if not self.groups or self.focus_get() is self.tree:
-            return  # the tree handles its own arrow keys
+        # The tree, folder list and number boxes use the arrow keys themselves.
+        if not self.groups or isinstance(self.focus_get(),
+                                         (ttk.Treeview, tk.Listbox, tk.Entry, ttk.Entry)):
+            return
         i = (self.current or 0) + d
         if 0 <= i < len(self.groups):
             self.tree.selection_set(str(i))
             self.tree.see(str(i))
 
-    def _thumb(self, path, size):
-        key = f"{size}|{path}"
-        if key not in self.thumbs:
-            try:
-                img = imaging.open_image(path, draft_size=(size * 2, size * 2))
-                img.thumbnail((size, size))
-                if img.mode not in ("RGB", "RGBA"):
-                    img = img.convert("RGBA")
-                self.thumbs[key] = ImageTk.PhotoImage(img)
-            except Exception:
-                ph = Image.new("RGB", (size, size // 2), "#ddd")
-                self.thumbs[key] = ImageTk.PhotoImage(ph)
-        return self.thumbs[key]
+    # ---- thumbnails ---------------------------------------------------------
+    def _thumb_worker(self):
+        """Background thread: makes thumbnails so slow files (RAW, huge PNGs) don't
+        freeze the window. Tk images must be made on the UI thread, so it hands back
+        plain PIL images through self.msgs."""
+        while True:
+            key, path, size = self.thumb_jobs.get()
+            if key not in self.wanted:  # the user has moved on to another group
+                self.msgs.put(("thumb", key, path, size, SKIPPED))
+                continue
+            self.msgs.put(("thumb", key, path, size, load_thumbnail(path, size)))
+
+    def _thumb_ready(self, key, path, size, img):
+        self.pending.discard(key)
+        if img is SKIPPED:
+            if key in self.wanted:  # skipped, but the user came back to this group since
+                self.pending.add(key)
+                self.thumb_jobs.put((key, path, size))
+            return
+        ph = ImageTk.PhotoImage(img) if img is not None else self._placeholder(size)
+        self._cache_thumb(key, ph)
+        if key in self.wanted:
+            self.wanted.discard(key)
+            lbl = self.card_images.get(key)
+            if lbl is not None and lbl.winfo_exists():
+                lbl.configure(image=ph)
+                self.shown_images.append(ph)
+
+    def _placeholder(self, size):
+        """Grey box shown while a thumbnail loads, or when a file can't be read."""
+        if size not in self._placeholders:
+            self._placeholders[size] = ImageTk.PhotoImage(
+                Image.new("RGB", (size, size // 2), "#ddd"))
+        return self._placeholders[size]
+
+    def _cached_thumb(self, key):
+        ph = self.thumbs.get(key)
+        if ph is not None:
+            self.thumbs.move_to_end(key)
+        return ph
+
+    def _cache_thumb(self, key, ph):
+        self.thumbs[key] = ph
+        self.thumbs.move_to_end(key)
+        while len(self.thumbs) > THUMB_CACHE:
+            self.thumbs.popitem(last=False)  # shown_images keeps on-screen ones alive
 
     def _show_group(self, idx):
         self.current = idx
         for w in self.cards.winfo_children():
             w.destroy()
+        self.card_images = {}
+        self.shown_images = []
+        self.wanted = set()
         if idx is None:
             return
         g = self.groups[idx]
-        self.config(cursor="watch")
         self.update_idletasks()
         # fit all copies side by side when there is room, but never smaller than 200px
         avail = max(self.canvas.winfo_width(), 600)
@@ -344,15 +425,23 @@ class App(tk.Tk):
         set_of = {id(f): n for n, c in enumerate(g.clusters, 1) for f in c}
         webp_rule = {id(c[0]) for c in g.clusters
                      if {"GIF", "WEBP"} <= {f["format"] for f in c}}
+        need: list[tuple[str, str]] = []  # thumbnails still to make: (key, path)
         for col, f in enumerate(g.files):
             marked = f["path"] in g.marked
             card = tk.Frame(self.cards, bd=3, relief="solid", padx=6, pady=6,
                             highlightthickness=0,
                             background="#ffe3e3" if marked else "#e6f4e6")
             card.grid(row=0, column=col, padx=6, sticky="n")
-            lbl = tk.Label(card, image=self._thumb(f["path"], size), width=size, height=size,
+            key = f"{size}|{f['path']}"
+            ph = self._cached_thumb(key)
+            if ph is None:
+                need.append((key, f["path"]))
+                ph = self._placeholder(size)
+            self.shown_images.append(ph)
+            lbl = tk.Label(card, image=ph, width=size, height=size,
                            background=card["background"], cursor="hand2")
             lbl.pack()
+            self.card_images[key] = lbl
             lbl.bind("<Double-Button-1>", lambda e, p=f["path"]: open_with_default_app(p))
             lbl.bind("<Button-1>", lambda e, p=f["path"]: self._toggle(p))
             state = tk.Label(card, text="DELETE" if marked else "KEEP",
@@ -361,7 +450,7 @@ class App(tk.Tk):
                              background=card["background"])
             state.pack(pady=(4, 2))
             if g.review:
-                tk.Label(card, text=f"Picture {chr(64 + set_of[id(f)])}",
+                tk.Label(card, text=f"Picture {picture_label(set_of[id(f)])}",
                          font=("Segoe UI", 10, "bold"), foreground="#8a6500",
                          background=card["background"]).pack()
             if id(f) in webp_rule:
@@ -399,7 +488,11 @@ class App(tk.Tk):
         tk.Label(self.cards, text=hint, wraplength=max(avail - 40, 400), justify="left", foreground="#666", background="#f4f4f4"
                  ).grid(row=1, column=0, columnspan=max(len(g.files), 1), sticky="w", pady=6)
         self.canvas.xview_moveto(0)
-        self.config(cursor="")
+        self.wanted = {k for k, _ in need}
+        for key, path in need:
+            if key not in self.pending:  # already queued after a quick re-render
+                self.pending.add(key)
+                self.thumb_jobs.put((key, path, size))
 
     def _toggle(self, path):
         g = self.groups[self.current]
@@ -437,7 +530,7 @@ class App(tk.Tk):
                                  "was deleted. Run setup again.")
             return
         all_gone = [i + 1 for i, g in enumerate(self.groups)
-                    if g.marked and len(g.marked) == len(g.files)]
+                    if g.files and {f["path"] for f in g.files} <= g.marked]
         if all_gone:
             messagebox.showwarning(
                 APP_NAME, "Every copy is marked in group(s) "
@@ -458,8 +551,7 @@ class App(tk.Tk):
         failed_paths = {e.split(": ", 1)[0] for e in failed}
         removed = set(paths) - failed_paths
         for g in self.groups:
-            g.files = [f for f in g.files if f["path"] not in removed]
-            g.marked -= removed
+            g.drop(removed)
         self.groups = [g for g in self.groups if len(g.files) > 1]
         self._fill_tree()
         self.status.set(f"Moved {len(removed):,} files to the Recycle Bin."

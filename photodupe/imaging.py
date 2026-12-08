@@ -49,6 +49,27 @@ def supported_extensions() -> set[str]:
     return exts
 
 
+# LibRaw's `flip` value (the camera's orientation) -> how to turn the picture upright.
+_RAW_FLIP = {
+    3: Image.Transpose.ROTATE_180,
+    5: Image.Transpose.ROTATE_90,   # stored turned 90° clockwise: turn it back
+    6: Image.Transpose.ROTATE_270,  # stored turned 90° counterclockwise: turn it back
+}
+
+
+def _upright_raw_preview(img: Image.Image, flip: int) -> Image.Image:
+    """The preview a camera embeds in a RAW file is stored sideways for portrait shots,
+    and usually has no EXIF rotation of its own: the rotation is in the RAW's `flip`."""
+    try:
+        orient = img.getexif().get(0x0112, 1)
+    except Exception:
+        orient = 1
+    if orient != 1:  # the preview says how to rotate it: trust that
+        return ImageOps.exif_transpose(img)
+    t = _RAW_FLIP.get(flip)
+    return img.transpose(t) if t is not None else img
+
+
 def open_image(path: str, draft_size: tuple[int, int] | None = None) -> Image.Image:
     """Open any supported image, upright (EXIF rotation applied), first frame only."""
     ext = os.path.splitext(path)[1].lower()
@@ -56,6 +77,7 @@ def open_image(path: str, draft_size: tuple[int, int] | None = None) -> Image.Im
         if not HAVE_RAW:
             raise ValueError("RAW support (rawpy) is not installed")
         with rawpy.imread(path) as raw:
+            flip = raw.sizes.flip
             try:
                 thumb = raw.extract_thumb()
             except Exception:
@@ -63,11 +85,11 @@ def open_image(path: str, draft_size: tuple[int, int] | None = None) -> Image.Im
             if thumb is not None and thumb.format == rawpy.ThumbFormat.JPEG:
                 img = Image.open(io.BytesIO(thumb.data))
                 img.load()
-            elif thumb is not None and thumb.format == rawpy.ThumbFormat.BITMAP:
-                img = Image.fromarray(thumb.data)
-            else:  # no preview embedded: do a fast, half-size decode
-                img = Image.fromarray(raw.postprocess(half_size=True, use_camera_wb=True))
-        return ImageOps.exif_transpose(img)
+                return _upright_raw_preview(img, flip)
+            if thumb is not None and thumb.format == rawpy.ThumbFormat.BITMAP:
+                return _upright_raw_preview(Image.fromarray(thumb.data), flip)
+            # no preview embedded: do a fast, half-size decode (LibRaw turns it upright)
+            return Image.fromarray(raw.postprocess(half_size=True, use_camera_wb=True))
 
     img = Image.open(path)
     if draft_size and img.format == "JPEG":
@@ -83,6 +105,8 @@ def image_info(path: str) -> tuple[int, int, str]:
     if ext in RAW_EXTS and HAVE_RAW:
         with rawpy.imread(path) as raw:
             s = raw.sizes
+            if s.flip in (5, 6):  # portrait: stored sideways
+                return s.height, s.width, ext[1:].upper()
             return s.width, s.height, ext[1:].upper()
     with Image.open(path) as img:
         w, h = img.size

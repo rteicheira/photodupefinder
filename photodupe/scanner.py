@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 import threading
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 
 from . import imaging
@@ -31,7 +33,20 @@ class Cache:
             "CREATE TABLE IF NOT EXISTS fp (path TEXT PRIMARY KEY, size INT, mtime REAL,"
             " width INT, height INT, format TEXT, digest TEXT, phash TEXT, dhash TEXT)"
         )
+        self._upgrade()
         self.lock = threading.Lock()
+
+    # Bump when fingerprints of some files change meaning, and forget those in _upgrade.
+    VERSION = 2
+
+    def _upgrade(self) -> None:
+        v = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if v < 2:  # before v2, portrait RAW files were fingerprinted sideways
+            for ext in imaging.RAW_EXTS:
+                self.db.execute("DELETE FROM fp WHERE lower(path) LIKE ?", ("%" + ext,))
+        if v < self.VERSION:
+            self.db.execute(f"PRAGMA user_version = {self.VERSION}")
+            self.db.commit()
 
     def get(self, path: str, size: int, mtime: float) -> dict | None:
         with self.lock:
@@ -59,6 +74,11 @@ class Cache:
     def commit(self) -> None:
         with self.lock:
             self.db.commit()
+
+    def close(self) -> None:
+        with self.lock:
+            self.db.commit()
+            self.db.close()
 
 
 # Pictures at least this similar, but not close enough to be sure duplicates, are
@@ -97,22 +117,62 @@ class Group:
             marks |= {f["path"] for f in c if f is not keep}
         return marks
 
+    def drop(self, paths: set[str]) -> None:
+        """Forget files that are gone (e.g. moved to the Recycle Bin), so later
+        auto-marking can't pick a deleted file as the copy to keep."""
+        if self.clusters:
+            self.clusters = [c for c in ([f for f in c if f["path"] not in paths]
+                                         for c in self.clusters) if c]
+            keeper_first(self)  # also rebuilds self.files
+        else:
+            self.files = [f for f in self.files if f["path"] not in paths]
+        self.marked &= {f["path"] for f in self.files}
+        self.review = len(self.clusters) > 1
+        self.identical = len({f["digest"] for f in self.files}) == 1
+        self.distance = max((imaging.hamming(a["phash"], b["phash"])
+                             for a in self.files for b in self.files), default=0)
 
-def find_files(folders: list[str], recursive: bool = True) -> list[str]:
+
+def _top_level(root: str):
+    """Like one step of os.walk(root): files only, so a folder named x.jpg isn't picked up."""
+    with os.scandir(root) as it:
+        files = [e.name for e in it if e.is_file()]
+    yield root, [], files
+
+
+def find_files(folders: list[str], recursive: bool = True,
+               errors: list[str] | None = None,
+               cancel: threading.Event | None = None) -> list[str]:
+    """Image files in `folders`. Folders that are missing or can't be read are skipped
+    and described in `errors` (if given), in both modes, instead of failing the scan.
+    Stops early (returning what it found so far) once `cancel` is set."""
     exts = imaging.supported_extensions()
     out: list[str] = []
     seen: set[str] = set()
+
+    def note(e: OSError):
+        if errors is not None:
+            errors.append(f"{e.filename or ''}: {e.strerror or e}")
+
     for root in folders:
-        walker = os.walk(root) if recursive else [(root, [], os.listdir(root))]
-        for dirpath, dirnames, filenames in walker:
-            dirnames[:] = [d for d in dirnames if not d.startswith(("$", "."))]
-            for name in filenames:
-                if os.path.splitext(name)[1].lower() in exts:
-                    p = os.path.normpath(os.path.join(dirpath, name))
-                    key = os.path.normcase(p)
-                    if key not in seen:
-                        seen.add(key)
-                        out.append(p)
+        if not os.path.isdir(root):
+            note(FileNotFoundError(2, "folder not found", root))
+            continue
+        walker = os.walk(root, onerror=note) if recursive else _top_level(root)
+        try:
+            for dirpath, dirnames, filenames in walker:
+                if cancel and cancel.is_set():
+                    return out
+                dirnames[:] = [d for d in dirnames if not d.startswith(("$", "."))]
+                for name in filenames:
+                    if os.path.splitext(name)[1].lower() in exts:
+                        p = os.path.normpath(os.path.join(dirpath, name))
+                        key = os.path.normcase(p)
+                        if key not in seen:
+                            seen.add(key)
+                            out.append(p)
+        except OSError as e:  # top-level folder unreadable (non-recursive mode)
+            note(e)
     return out
 
 
@@ -123,10 +183,56 @@ def _safe_fingerprint(path: str):
         return None, f"{path}: {e}"
 
 
+CRASH_NOTE = "reading this file crashed the image library, so it was skipped"
+COMMIT_EVERY = 200  # save fingerprints to the cache this often, so a crash loses little
+# Windows can't run a process pool with more than 61 workers (ValueError above that).
+MAX_WORKERS = 61 if sys.platform == "win32" else 1024
+
+
+def _run_pool(paths: list[str], workers: int, on_result, cancel) -> bool:
+    """Fingerprints `paths` in worker processes, calling on_result(path, fp, err) for each
+    file that finishes. Returns True if a worker process died: the files that got no
+    on_result call were then not done."""
+    broken = False
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = {}
+        try:
+            for p in paths:
+                futures[pool.submit(_safe_fingerprint, p)] = p
+        except BrokenProcessPool:
+            broken = True
+        for fut in as_completed(futures):
+            if cancel and cancel.is_set():
+                for f in futures:
+                    f.cancel()
+                break
+            try:
+                fp, err = fut.result()
+            except BrokenProcessPool:
+                broken = True
+                continue  # keep collecting the files that did finish
+            on_result(futures[fut], fp, err)
+    return broken
+
+
 def fingerprint_all(paths, progress=None, cancel: threading.Event | None = None,
                     cache: Cache | None = None, workers: int | None = None):
-    """Returns (fingerprints, errors). progress(done, total) is called as work completes."""
+    """Returns (fingerprints, errors). progress(done, total) is called as work completes.
+
+    A file that crashes the image library (rather than raising an error) kills its
+    worker process and with it the whole pool. When that happens the unfinished files
+    are retried one at a time: the first one that does not finish is the culprit. It
+    is reported as an error, and the rest go back to running in parallel."""
+    own_cache = cache is None
     cache = cache or Cache()
+    try:
+        return _fingerprint_all(paths, progress, cancel, cache, workers)
+    finally:
+        if own_cache:
+            cache.close()
+
+
+def _fingerprint_all(paths, progress, cancel, cache: Cache, workers):
     results, errors, todo = [], [], []
     for p in paths:
         try:
@@ -143,25 +249,37 @@ def fingerprint_all(paths, progress=None, cancel: threading.Event | None = None,
     done = total - len(todo)
     if progress:
         progress(done, total)
-    if todo:
-        workers = workers or max(1, (os.cpu_count() or 2) - 1)
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_safe_fingerprint, p) for p in todo]
-            for fut in as_completed(futures):
-                if cancel and cancel.is_set():
-                    for f in futures:
-                        f.cancel()
-                    break
-                fp, err = fut.result()
-                if fp:
-                    results.append(fp)
-                    cache.put(fp)
-                else:
-                    errors.append(err)
-                done += 1
-                if progress and (done % 10 == 0 or done == total):
-                    progress(done, total)
-    cache.commit()
+    finished: set[str] = set()
+
+    def on_result(path, fp, err):
+        nonlocal done
+        finished.add(path)
+        if fp:
+            results.append(fp)
+            cache.put(fp)
+        else:
+            errors.append(err)
+        done += 1
+        if done % COMMIT_EVERY == 0:
+            cache.commit()
+        if progress and (done % 10 == 0 or done == total):
+            progress(done, total)
+
+    workers = min(workers or max(1, (os.cpu_count() or 2) - 1), MAX_WORKERS)
+    remaining, serial = todo, False
+    try:
+        while remaining and not (cancel and cancel.is_set()):
+            broken = _run_pool(remaining, 1 if serial else workers, on_result, cancel)
+            remaining = [p for p in remaining if p not in finished]
+            if not broken:
+                break
+            if serial and remaining:
+                # one worker runs files in order, so the first unfinished one crashed it
+                culprit = remaining.pop(0)
+                on_result(culprit, None, f"{culprit}: {CRASH_NOTE}")
+            serial = not serial
+    finally:
+        cache.commit()
     return results, errors
 
 
@@ -256,9 +374,39 @@ def group_duplicates(fps: list[dict], threshold: int | None,
     for i, j in loose_pairs:
         loose.union(i, j)
 
+    # Matches chain (A~B and B~C put A and C together even when A and C differ a lot),
+    # so split each chained set into tight sets where EVERY pair is a sure match.
+    # Whatever gets split off stays in the same group, but as a separate picture to review.
+    def is_sure(a: dict, b: dict) -> bool:
+        if a["digest"] == b["digest"]:
+            return True
+        return (threshold is not None
+                and imaging.hamming(a["phash"], b["phash"]) <= threshold
+                and imaging.hamming(a["dhash"], b["dhash"]) <= threshold + 4)
+
+    chained: dict[int, list[int]] = {}
+    for i in range(n):
+        chained.setdefault(sure.find(i), []).append(i)
+    tight_of = [0] * n
+    next_id = 0
+    for members in chained.values():
+        members.sort(key=lambda i: keep_score(fps[i]), reverse=True)
+        tight: list[list[int]] = []
+        for i in members:
+            for c in tight:
+                if all(is_sure(fps[i], fps[j]) for j in c):
+                    c.append(i)
+                    break
+            else:
+                tight.append([i])
+        for c in tight:
+            for i in c:
+                tight_of[i] = next_id
+            next_id += 1
+
     buckets: dict[int, dict[int, list[dict]]] = {}
     for i in range(n):
-        buckets.setdefault(loose.find(i), {}).setdefault(sure.find(i), []).append(fps[i])
+        buckets.setdefault(loose.find(i), {}).setdefault(tight_of[i], []).append(fps[i])
 
     groups = []
     for clusters in buckets.values():

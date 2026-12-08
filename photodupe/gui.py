@@ -24,7 +24,8 @@ APP_NAME = "Photo Dupe Finder"
 THUMB = 340
 THUMB_CACHE = 150  # thumbnails kept in memory (up to ~460 KB each at full size)
 SKIPPED = "skipped"  # the loader dropped a thumbnail nobody needs any more
-ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+# Icons live in the project's top-level assets folder, next to the photodupe package.
+ASSETS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
 ICON_ICO = os.path.join(ASSETS, "icon.ico")
 ICON_PNG = os.path.join(ASSETS, "icon.png")
 

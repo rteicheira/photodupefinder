@@ -4,7 +4,15 @@ Finds duplicate photos and lets you pick which copies to send to the Recycle Bin
 
 Reads: JPEG, PNG, GIF, BMP, TIFF, WEBP, AVIF, HEIC/HEIF, and camera RAW (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, PEF, SRW).
 
-## First time
+## Download (easiest)
+
+1. From the [Releases page](https://github.com/rteicheira/photodupefinder/releases), download `PhotoDupeFinder-v<version>-windows-x64.zip` (Windows 10/11, 64-bit). Python is not needed.
+2. Unzip it anywhere, for example into `Documents`. Keep the files together: the app needs its `_internal` folder.
+3. Double-click `PhotoDupeFinder.exe`. Right-click it and choose *Pin to Start* or *Send to > Desktop (create shortcut)* if you like.
+
+> **"Windows protected your PC":** the app isn't signed with a paid code-signing certificate, so Windows SmartScreen warns the first time you run it. Click **More info**, then **Run anyway**. You only need to do this once.
+
+## Run from source instead
 
 1. Double-click `Setup.bat`. If Python isn't installed it offers to install it (then run `Setup.bat` a second time). It puts everything in a `.venv` folder here.
 2. Double-click `Photo Dupe Finder.bat` to start the app.

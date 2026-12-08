@@ -431,3 +431,7 @@ FodyWeavers.xsd
 
 # Shortcut made by Setup.bat (points at this PC's paths)
 Photo Dupe Finder.lnk
+
+# Build output from build_exe.py
+/build/
+/dist/

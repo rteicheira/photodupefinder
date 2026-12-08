@@ -9,13 +9,21 @@ Reads: JPEG, PNG, GIF, BMP, TIFF, WEBP, AVIF, HEIC/HEIF, and camera RAW (CR2, CR
 1. Double-click `Setup.bat`. If Python isn't installed it offers to install it (then run `Setup.bat` a second time). It puts everything in a `.venv` folder here.
 2. Double-click `Photo Dupe Finder.bat` to start the app.
 
+> **Python version:** Python 3.12 is recommended. Setup accepts any Python from 3.10 up, but the HEIC and RAW image libraries can take a while to support a brand-new Python release. If setup fails at "Installing libraries", install Python 3.12 from [python.org](https://www.python.org/downloads/), delete the `.venv` folder, and run `Setup.bat` again.
+
 ## Using it
 
 - Add one or more folders and click Find duplicates.
 - Each group shows every copy side by side with size, resolution, format, date and folder.
 - The best copy (most pixels, then biggest file) is marked KEEP; the rest DELETE.
   *Exception: when a group has both a GIF and a WEBP, the WEBP is kept, whatever its size or dimensions. Click a picture or its Keep/Delete button to change that. Double-click to open it.*
-- "Move marked to Recycle Bin" deletes nothing permanently. It refuses if every copy in a group is marked.
+- "Move marked to Recycle Bin" sends files to the Recycle Bin, so they can be restored. It refuses if every copy in a group is marked.
+- **Removable media and network drives have no Recycle Bin.** Files deleted from a USB stick, SD card or network drive are deleted permanently. The app warns you before doing this, and you can say No. (Some NAS boxes have their own recycle bin for network shares if it's turned on in the NAS settings.)
+
+## Before you scan
+
+- **Don't add the same folder twice by different paths**, such as a mapped drive (`Q:\Photos`) and its network path (`\\NAS\Photos`), or a folder and a shortcut or link to it. Each photo would then look like a byte-identical duplicate of itself, and deleting the "extra copy" deletes the only one.
+- **OneDrive (and similar sync folders):** if files are kept "online-only", scanning reads every photo, which makes OneDrive download the whole folder. That can take a long time and use a lot of disk space. Scan a folder whose files are already on this PC, or set it to "Always keep on this device" first.
 
 ## Match settings
 

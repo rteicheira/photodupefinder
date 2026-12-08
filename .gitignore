@@ -428,3 +428,6 @@ FodyWeavers.xsd
 
 # Local code review reports
 /audits/
+
+# Shortcut made by Setup.bat (points at this PC's paths)
+Photo Dupe Finder.lnk

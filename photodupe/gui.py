@@ -68,6 +68,37 @@ def load_thumbnail(path: str, size: int) -> Image.Image | None:
         return None
 
 
+_DRIVE_REMOVABLE, _DRIVE_REMOTE = 2, 4  # Windows GetDriveTypeW results
+
+
+def drive_root(path: str) -> str:
+    """The drive or network share a path is on, e.g. 'E:\\' or '\\\\nas\\photos\\'."""
+    if sys.platform == "win32":
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        if ctypes.windll.kernel32.GetVolumePathNameW(path, buf, len(buf)):
+            return buf.value
+    drive = os.path.splitdrive(os.path.abspath(path))[0]
+    return drive + os.sep if drive else os.sep
+
+
+def no_recycle_bin(paths) -> dict[str, list[str]]:
+    """Paths on drives where Windows has no Recycle Bin (USB sticks, SD cards and other
+    removable media, and network drives), grouped by drive. Deleting there is permanent."""
+    if sys.platform != "win32":
+        return {}
+    import ctypes
+    kinds: dict[str, int] = {}
+    risky: dict[str, list[str]] = {}
+    for p in paths:
+        root = drive_root(p)
+        if root not in kinds:
+            kinds[root] = ctypes.windll.kernel32.GetDriveTypeW(root)
+        if kinds[root] in (_DRIVE_REMOVABLE, _DRIVE_REMOTE):
+            risky.setdefault(root, []).append(p)
+    return risky
+
+
 def show_in_folder(path: str):
     if sys.platform == "win32":
         subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
@@ -540,7 +571,19 @@ class App(tk.Tk):
             return
         paths = [p for g in self.groups for p in g.marked]
         size = sum(f["size"] for g in self.groups for f in g.files if f["path"] in g.marked)
-        if not messagebox.askyesno(
+        risky = no_recycle_bin(paths)
+        if risky:
+            n_risky = sum(len(v) for v in risky.values())
+            drives = ", ".join(sorted(risky))
+            question = (
+                f"WARNING: {n_risky:,} of the {len(paths):,} marked files are on removable "
+                f"media or a network drive ({drives}).\n\n"
+                "Windows has no Recycle Bin there, so those files will be PERMANENTLY "
+                "deleted and can't be restored.\n\n"
+                f"Delete {len(paths):,} files ({human_size(size)}) anyway?")
+            if not messagebox.askyesno(APP_NAME, question, icon="warning", default="no"):
+                return
+        elif not messagebox.askyesno(
                 APP_NAME, f"Move {len(paths):,} files ({human_size(size)}) to the Recycle Bin?"):
             return
         failed = []

@@ -4,6 +4,10 @@ Finds duplicate photos and lets you pick which copies to send to the Recycle Bin
 
 Reads: JPEG, PNG, GIF, BMP, TIFF, WEBP, AVIF, HEIC/HEIF, and camera RAW (CR2, CR3, NEF, ARW, DNG, ORF, RW2, RAF, PEF, SRW).
 
+A writeup can be found on my website [RussTeicheira.Net | Photo Dupe Finder](https://russteicheira.net/photo-dupe-finder/).
+
+[![CodeQL](https://github.com/rteicheira/photodupefinder/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/rteicheira/photodupefinder/actions/workflows/github-code-scanning/codeql)
+
 ## Download (easiest)
 
 1. From the [Releases page](https://github.com/rteicheira/photodupefinder/releases), download `PhotoDupeFinder-v<version>-windows-x64.zip` (Windows 10/11, 64-bit). Python is not needed.
